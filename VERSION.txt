@@ -1,0 +1,3 @@
+ISIC Intelligence Engine
+Version: 0.9.8
+Release: GitHub & Render deployment readiness

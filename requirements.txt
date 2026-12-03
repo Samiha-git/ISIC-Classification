@@ -1,0 +1,11 @@
+streamlit>=1.50
+pandas
+numpy
+openpyxl
+XlsxWriter
+rapidfuzz
+scikit-learn
+SQLAlchemy>=2.0
+plotly
+pytest
+# Optional (v0.2+ semantic layer): spacy, sentence-transformers

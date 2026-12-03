@@ -1,0 +1,184 @@
+"""Streamlit views for Module 3: validation (dataset checks + expert review) and quality dashboard."""
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+from utils.i18n import tr
+import config
+from core import mapping_engine as me
+from core import quality
+from core import version_manager as vm
+from core.classification_engine import ClassificationEngine
+from core.validation_engine import CodeValidator, validate_dataset
+from utils import audit_logger as audit
+from utils.export_manager import to_csv_bytes, to_excel_bytes, to_excel_multi
+from utils.file_handler import read_dataset
+
+C = config.COLORS
+STATUS_COLORS = {"validated": C["turquoise"], "pending": C["orange"], "unclassified": C["muted"],
+                 "rejected": "#C0392B"}
+BASIS_COLORS = {"Machine proposal": C["blue"], "Expert-validated": C["turquoise"]}
+
+
+def status_chart(rec):
+    d = rec.status.value_counts().reset_index()
+    return px.bar(d, x="status", y="count", color="status", color_discrete_map=STATUS_COLORS)
+
+
+def dist_chart(rec, lk, level, top=20):
+    d = quality.distribution(rec, lk, level)
+    if d.empty:
+        return None
+    keep = d.groupby("Key")["Count"].sum().nlargest(top).index
+    return px.bar(d[d.Key.isin(keep)], x="Key", y="Count", color="Basis", barmode="group",
+                  color_discrete_map=BASIS_COLORS)
+
+
+def render_quality():
+    st.subheader("Data Quality & Reports")
+    rec = quality.records(quality.results_frame())
+    if rec.empty:
+        st.info("No classification results yet. Indicators appear once records have been processed.")
+        return
+    validator, lk = CodeValidator.from_db(), quality.lookup()
+    k = quality.kpis(rec, validator, me.mapping_stats())
+    items = list(k.items())
+    for row in (items[:5], items[5:]):
+        cols = st.columns(5)
+        for col, (name, val) in zip(cols, row):
+            col.metric(name, val)
+    st.caption("Machine proposals are suggestions; only 'Expert-validated' counts as approved.")
+    c1, c2 = st.columns(2)
+    c1.markdown("**Validation status**")
+    c1.plotly_chart(status_chart(rec), width="stretch")
+    conf = rec.confidence.value_counts().reset_index()
+    c2.markdown("**Confidence of machine proposals**")
+    c2.plotly_chart(px.bar(conf, x="confidence", y="count", color_discrete_sequence=[C["blue"]]), width="stretch")
+    for level, label in (("section", "Distribution by ISIC section"), ("division", "Distribution by division (top 20)")):
+        fig = dist_chart(rec, lk, level)
+        st.markdown(tr(f"**{label}**"))
+        st.plotly_chart(fig, width="stretch") if fig else st.caption("No data.")
+    out = rec.copy()
+    out["machine_title"] = [lk.get((r, c), (None, None, None))[2] for r, c in zip(out.revision, out.machine_code)]
+    sheets = {"Summary": pd.DataFrame(list(k.items()), columns=["Indicator", "Value"]),
+              "By_Section": quality.distribution(rec, lk, "section"),
+              "By_Division": quality.distribution(rec, lk, "division"),
+              "Records": out, "Audit_Trail": quality.load_history()}
+    st.download_button("Download quality report (Excel)", to_excel_multi(sheets), "isic_quality_report.xlsx")
+
+
+def _dataset_tab():
+    up = st.file_uploader("Dataset to validate (Excel / CSV)", type=["csv", "xlsx", "xls"], key="val_up")
+    if not up:
+        return
+    try:
+        df = read_dataset(up)
+    except Exception as e:
+        st.error(str(e))
+        return
+    st.dataframe(df.head(10), width="stretch")
+    none = "(no code column)"
+    c = st.columns(4)
+    idc = c[0].selectbox("Business ID", df.columns, key="v_id")
+    dc = c[1].selectbox("Description", df.columns, index=min(1, len(df.columns) - 1), key="v_d")
+    cc = c[2].selectbox("ISIC code", [none] + list(df.columns), key="v_c")
+    rev = c[3].selectbox("ISIC revision", config.SUPPORTED_REVISIONS, key="v_rev")
+    cross = st.checkbox("Compare each code with the engine's top candidates (slower, heuristic)", False)
+    if st.button("Validate", type="primary"):
+        inst = vm.installed_revisions()
+        if cc != none and rev not in inst:
+            st.warning(tr("ISIC {rev} reference data is not installed: code validation is impossible.").format(rev=rev))
+            return
+        eng = ClassificationEngine.from_db(rev) if cross and cc != none else None
+        res, summ = validate_dataset(df, idc, dc, None if cc == none else cc, rev, CodeValidator.from_db(), engine=eng)
+        st.session_state["val"] = (res, summ)
+    if "val" in st.session_state:
+        res, summ = st.session_state["val"]
+        cols = st.columns(5)
+        for i, (name, val) in enumerate(summ.items()):
+            cols[i % 5].metric(name, "—" if val is None else val)
+        only = st.checkbox("Show only records needing expert review", True)
+        st.dataframe(res[res.Needs_Expert_Review] if only else res, width="stretch", hide_index=True)
+        d = st.columns(2)
+        d[0].download_button("Download CSV", to_csv_bytes(res), "validation_results.csv", "text/csv")
+        d[1].download_button("Download report (Excel)", to_excel_multi(
+            {"Summary": pd.DataFrame(list(summ.items()), columns=["Indicator", "Value"]), "Records": res}),
+            "validation_report.xlsx")
+
+
+def _review_tab():
+    rec = quality.records(quality.results_frame())
+    pend = rec[rec.status.eq("pending") & rec.machine_code.notna()]
+    if pend.empty:
+        st.info("No pending proposals.")
+    else:
+        lk = quality.lookup()
+        c = st.columns(2)
+        conf = c[0].multiselect("Confidence", ["High", "Medium", "Low"], ["Medium", "Low"], key="rq_confidence")
+        page_size = c[1].selectbox("Rows per page", [100, 250, 500, 1000], index=3, key="rq_page_size")
+        filtered = pend[pend.confidence.isin(conf)].copy()
+        if filtered.empty:
+            st.info("No pending proposals match the selected confidence filters.")
+            with st.expander("Audit trail"):
+                h = quality.load_history()
+                st.dataframe(h, width="stretch", hide_index=True)
+                if len(h):
+                    st.download_button("Download audit trail", to_csv_bytes(h), "audit_trail.csv", "text/csv")
+            return
+        total_pages = max(1, (len(filtered) + int(page_size) - 1) // int(page_size))
+        saved_page = min(max(int(st.session_state.get("rq_page", 1)), 1), total_pages)
+
+        nav = st.columns([1, 2, 1])
+        if nav[0].button("← Previous", disabled=saved_page <= 1, key="rq_prev"):
+            st.session_state["rq_page"] = saved_page - 1
+            st.rerun()
+        selected_page = nav[1].selectbox(
+            "Page", options=list(range(1, total_pages + 1)), index=saved_page - 1,
+            format_func=lambda p: f"Page {p} / {total_pages}",
+            key=f"rq_page_selector_{page_size}_{len(filtered)}_{'-'.join(conf)}",
+        )
+        st.session_state["rq_page"] = int(selected_page)
+        if nav[2].button("Next →", disabled=saved_page >= total_pages, key="rq_next"):
+            st.session_state["rq_page"] = min(saved_page + 1, total_pages)
+            st.rerun()
+
+        v, meta = quality.paginate_records(filtered, selected_page, int(page_size))
+        st.caption(
+            f"Showing records {meta['start']:,}–{meta['end']:,} of {meta['total']:,} pending records "
+            f"({len(pend):,} pending before confidence filter)."
+        )
+        v["Proposed_title"] = [lk.get((r, c_), (None, None, ""))[2] for r, c_ in zip(v.revision, v.machine_code)]
+        allsel = st.checkbox("Select all on this page", key=f"rq_all_{selected_page}_{page_size}_{len(filtered)}")
+        view = v[["result_id", "business_id", "original", "machine_code", "Proposed_title", "confidence"]].copy()
+        view.insert(0, "Select", allsel)
+        ed = st.data_editor(
+            view, hide_index=True, width="stretch",
+            key=f"rq_editor_{selected_page}_{page_size}_{len(v)}_{int(v.result_id.iloc[0])}_{int(v.result_id.iloc[-1])}",
+            disabled=[col for col in view.columns if col != "Select"],
+        )
+        ids = ed.loc[ed.Select, "result_id"].astype(int).tolist()
+        expert = st.text_input("Expert", key="rq_exp")
+        comment = st.text_input("Comment", key="rq_com")
+        b = st.columns(2)
+        if b[0].button(f"Accept selected ({len(ids)})", key="rq_accept") and ids:
+            n = audit.record_bulk_decision(ids, "accept", expert, comment)
+            st.success(tr("{n} decision(s) recorded.").format(n=n))
+            st.rerun()
+        if b[1].button(f"Reject selected ({len(ids)})", key="rq_reject") and ids:
+            n = audit.record_bulk_decision(ids, "reject", expert, comment)
+            st.success(tr("{n} decision(s) recorded.").format(n=n))
+            st.rerun()
+        st.caption("For a corrected code, use Modify on the individual classification page.")
+    with st.expander("Audit trail"):
+        h = quality.load_history()
+        st.dataframe(h, width="stretch", hide_index=True)
+        if len(h):
+            st.download_button("Download audit trail", to_csv_bytes(h), "audit_trail.csv", "text/csv")
+
+
+def render_validation():
+    st.subheader("Classification Validation")
+    t1, t2 = st.tabs(["Validate a dataset", "Expert review queue"])
+    with t1:
+        _dataset_tab()
+    with t2:
+        _review_tab()
