@@ -2,7 +2,7 @@ services:
   - type: web
     name: isic-intelligence-engine
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: bash scripts/render_start.sh
     healthCheckPath: /_stcore/health
@@ -12,14 +12,10 @@ services:
       - key: ISIC_DEPLOYMENT_MODE
         value: hosted
       - key: ISIC_DATA_DIR
-        value: /var/data
+        value: /tmp/isic-engine-data
       - key: ISIC_AUTH_ENABLED
         value: "true"
       - key: ISIC_AUTH_USERNAME
         sync: false
       - key: ISIC_AUTH_PASSWORD_HASH
         sync: false
-    disk:
-      name: isic-engine-data
-      mountPath: /var/data
-      sizeGB: 1

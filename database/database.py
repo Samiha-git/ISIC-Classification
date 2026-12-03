@@ -1,6 +1,8 @@
 """Engine, session factory and schema initialisation."""
 from contextlib import contextmanager
+from pathlib import Path
 from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
 import config
 from database.models import Base
@@ -9,11 +11,14 @@ _engines = {}
 
 
 def get_engine(db_path=None):
-    path = str(db_path or config.DB_PATH)
-    if path not in _engines:
-        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        _engines[path] = create_engine(f"sqlite:///{path}", future=True)
-    return _engines[path]
+    path = Path(db_path or config.DB_PATH).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(path.resolve())
+    if key not in _engines:
+        # URL.create safely handles Windows drive letters and spaces in paths.
+        url = URL.create("sqlite", database=key)
+        _engines[key] = create_engine(url, future=True)
+    return _engines[key]
 
 
 def init_db(db_path=None):

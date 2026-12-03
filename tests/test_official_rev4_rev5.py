@@ -7,7 +7,7 @@ from core import version_manager as vm
 
 def test_official_rev4_rev5_and_correspondence(tmp_path):
     root = Path(__file__).resolve().parents[1]
-    official = root / "data" / "official_sources"
+    official = root / "data" / "references"
     db = tmp_path / "official.db"
     refs = tmp_path / "refs"
 
@@ -53,7 +53,7 @@ def test_official_reference_files_auto_load_including_txt(tmp_path):
     root = Path(__file__).resolve().parents[1]
     refs = tmp_path / "references"
     refs.mkdir()
-    official = root / "data" / "official_sources"
+    official = root / "data" / "references"
     shutil.copy2(official / "ISIC_Rev4_structure.txt", refs / "ISIC_Rev4_structure.txt")
     shutil.copy2(official / "ISIC_Rev5_structure.csv", refs / "ISIC_Rev5_structure.csv")
     shutil.copy2(official / "ISIC_Rev4_to_Rev5_correspondence.xlsx",
@@ -70,7 +70,7 @@ def test_failed_correspondence_import_does_not_replace_official_table(tmp_path):
     import pytest
 
     root = Path(__file__).resolve().parents[1]
-    official = root / "data" / "official_sources"
+    official = root / "data" / "references"
     db = tmp_path / "safe.db"
     vm.import_structure(official / "ISIC_Rev4_structure.txt", "Rev.4", db_path=db,
                         reference_dir=tmp_path / "refs")
@@ -87,7 +87,7 @@ def test_failed_correspondence_import_does_not_replace_official_table(tmp_path):
 
 def test_code_explorer_expands_hierarchy_and_preserves_official_metadata(tmp_path):
     root = Path(__file__).resolve().parents[1]
-    official = root / "data" / "official_sources"
+    official = root / "data" / "references"
     db = tmp_path / "explorer.db"
     refs = tmp_path / "refs"
     vm.import_structure(official / "ISIC_Rev4_structure.txt", "Rev.4", db_path=db, reference_dir=refs)

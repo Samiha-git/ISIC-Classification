@@ -68,7 +68,7 @@ def test_import_official_unsd_headers_and_hierarchical_csv(tmp_path):
 def test_official_unsd_file_counts_and_auto_load(tmp_path):
     from core.reference_loader import auto_load
     import shutil
-    source = Path(__file__).resolve().parents[1] / "data" / "official_sources" / "ISIC_Rev5_structure.csv"
+    source = Path(__file__).resolve().parents[1] / "data" / "references" / "ISIC_Rev5_structure.csv"
     assert source.exists()
     ref = tmp_path / "references"
     ref.mkdir()
@@ -94,3 +94,12 @@ def test_invalid_structure_does_not_replace_existing_revision(tmp_path):
     with pytest.raises(ValueError, match="no corresponding group"):
         vm.import_structure(bad, "Rev.5", db_path=db, reference_dir=tmp_path / "refs")
     assert len(vm.get_categories("Rev.5", db_path=db)) == 5
+
+
+
+def test_database_path_with_spaces_creates_parent_directory(tmp_path):
+    from database.database import init_db
+
+    db = tmp_path / "folder with spaces" / "portable engine.sqlite"
+    init_db(db)
+    assert db.exists()

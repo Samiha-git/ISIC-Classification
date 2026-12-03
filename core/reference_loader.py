@@ -85,6 +85,8 @@ def auto_load(db_path=None, reference_dir=None) -> dict:
                 installed = vm.installed_revisions(db_path)
                 if kind == "structure":
                     if rev in installed and _known(digest, kind, rev, db_path):
+                        vm.refresh_source_location(digest, kind, rev, p,
+                                                   reference_dir=base, db_path=db_path)
                         row["status"] = "already loaded"
                     else:
                         n = vm.import_structure(p, rev, version_label=f"auto:{p.name}", db_path=db_path,
@@ -96,6 +98,8 @@ def auto_load(db_path=None, reference_dir=None) -> dict:
                     if rev not in installed:
                         row.update(status="skipped", detail=f"import the {rev} structure first")
                     elif _known(digest, kind, rev, db_path) and rev not in forced:
+                        vm.refresh_source_location(digest, kind, rev, p,
+                                                   reference_dir=base, db_path=db_path)
                         row["status"] = "already loaded"
                     else:
                         r = vm.import_notes(p, rev, db_path=db_path, reference_dir=base, store=False)
@@ -105,9 +109,14 @@ def auto_load(db_path=None, reference_dir=None) -> dict:
                     if not {"Rev.4", "Rev.5"} <= set(installed):
                         row.update(status="skipped", detail="import both structures (Rev.4 and Rev.5) first")
                     elif _known(digest, kind, PAIR, db_path):
+                        vm.refresh_source_location(digest, kind, PAIR, p,
+                                                   reference_dir=base, db_path=db_path)
                         row["status"] = "already loaded"
                     else:
-                        n = vm.import_correspondence(p, "Rev.4", "Rev.5", db_path=db_path)
+                        n = vm.import_correspondence(p, "Rev.4", "Rev.5",
+                                                     db_path=db_path,
+                                                     reference_dir=base,
+                                                     store=False)
                         loaded += 1
                         row.update(status="loaded", detail=f"{n} pairs")
         except Exception as e:  # one bad file must not block the others

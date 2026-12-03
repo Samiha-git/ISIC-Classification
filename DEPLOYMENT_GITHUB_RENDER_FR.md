@@ -43,16 +43,17 @@ Deux options :
 - Dans Render, choisir **New → Blueprint** et connecter le dépôt contenant `render.yaml`.
 - Ou créer un Web Service Python en reprenant les commandes du `render.yaml`.
 
-Le Blueprint prévoit :
+Le Blueprint Free prévoit :
 
 - `pip install -r requirements.txt` comme commande de build ;
 - `bash scripts/render_start.sh` comme commande de démarrage ;
 - Streamlit sur `0.0.0.0:$PORT` ;
-- un disque persistant monté sur `/var/data` ;
-- `ISIC_DATA_DIR=/var/data` ;
+- un répertoire de travail `/tmp/isic-engine-data` ;
+- `ISIC_DATA_DIR=/tmp/isic-engine-data` ;
+- aucun disque persistant (compatible avec Render Free).
 - authentification activée par défaut.
 
-Le disque persistant Render nécessite un plan compatible et peut entraîner un coût. Vérifier les tarifs et les limites actuelles dans le tableau de bord Render avant validation.
+Le plan Free ne fournit pas de disque persistant. Les données écrites dans `/tmp/isic-engine-data` sont éphémères : elles peuvent être perdues lors d'un redémarrage, d'un redéploiement ou d'une mise en veille/réactivation du service. Les fichiers de référence livrés avec le dépôt sont recopiés au démarrage, mais les imports utilisateurs, la base SQLite et l'historique de travail ne sont pas garantis après la disparition de l'instance. Pour conserver les imports et l'historique, il faut un stockage persistant compatible ou une base de données externe.
 
 ## 4. Configurer les secrets Render
 
@@ -64,15 +65,15 @@ Dans **Environment**, renseigner :
 | `ISIC_AUTH_USERNAME` | Identifiant dédié au pilote |
 | `ISIC_AUTH_PASSWORD_HASH` | Hash PBKDF2 généré à l'étape 2 |
 | `ISIC_DEPLOYMENT_MODE` | `hosted` |
-| `ISIC_DATA_DIR` | `/var/data` |
+| `ISIC_DATA_DIR` | `/tmp/isic-engine-data` |
 
 Ne pas utiliser un identifiant ou mot de passe professionnel partagé avec d'autres services. Pour plusieurs testeurs, cette version utilise un identifiant de pilote commun : prévoir une rotation du mot de passe après le pilote. Une gestion multi-utilisateur avec rôles n'est pas encore incluse.
 
 ## 5. Persistance et référentiels
 
-Au premier démarrage, `scripts/render_start.sh` prépare le dossier de données. `security/prepare_runtime.py` copie les référentiels livrés avec l'application vers le disque persistant uniquement lorsqu'ils sont absents. La base SQLite est créée dans `/var/data` ; les fichiers ajoutés par les testeurs et les résultats sont donc conservés après redémarrage tant que le disque persistant est attaché.
+Au premier démarrage, `scripts/render_start.sh` prépare le dossier de données. `security/prepare_runtime.py` copie les référentiels livrés avec l'application vers le répertoire d'exécution lorsqu'ils sont absents. Sur Render Free, la base SQLite et les fichiers importés sont stockés dans un système de fichiers éphémère : ils peuvent disparaître lors d'un redémarrage, d'un redéploiement ou d'une mise en veille/réactivation.
 
-Ne pas supprimer ou remplacer le disque Render sans sauvegarde. Utiliser le module **Data & History Management** pour sauvegarder la base avant toute opération de maintenance.
+Le module **Data & History Management** peut produire une sauvegarde, mais une sauvegarde conservée uniquement dans le même répertoire éphémère ne constitue pas une sauvegarde durable. Télécharger les sauvegardes hors de l'instance. Pour une utilisation durable avec conservation des imports et de l'historique, utiliser un plan avec stockage persistant ou une base externe.
 
 ## 6. Contrôles avant d'envoyer le lien au collègue
 
@@ -85,7 +86,7 @@ Ne pas supprimer ou remplacer le disque Render sans sauvegarde. Utiliser le modu
 - [ ] Mapping testé sur un petit fichier synthétique.
 - [ ] Import, export, sauvegarde et redémarrage vérifiés.
 - [ ] Aucun jeu de données confidentiel n'est utilisé.
-- [ ] La persistance est confirmée après un redémarrage manuel du service.
+- [ ] Le comportement éphémère est vérifié après redémarrage ; les imports utilisateurs ne sont pas supposés persistants sur Free.
 
 ## 7. Limites de sécurité de cette version
 

@@ -71,3 +71,73 @@ def test_identical_duplicate_reference_is_reported_and_loaded_once(tmp_path):
     assert result["loaded"] == 1
     assert "duplicate" in statuses.values()
     assert vm.installed_revisions(db)["Rev.5"] == len(ROWS)
+
+
+
+def test_source_paths_are_relative_and_repaired_after_moving_installation(tmp_path):
+    import shutil
+
+    original_refs = tmp_path / "original" / "references"
+    original_db = tmp_path / "original" / "engine.db"
+    original_refs.mkdir(parents=True)
+    write(original_refs / "ISIC_Rev4_structure.csv")
+    write(original_refs / "ISIC_Rev5_structure.csv")
+    pd.DataFrame({
+        "ISIC4code": ["0111"],
+        "ISIC5code": ["0111"],
+    }).to_csv(original_refs / "ISIC_Rev4_to_Rev5_correspondence.csv", index=False)
+
+    first = auto_load(original_db, original_refs)
+    assert first["errors"] == 0
+
+    sources = vm.list_sources(original_db)
+    assert sources["stored_path"].notna().all()
+    assert all(not Path(value).is_absolute() for value in sources["stored_path"])
+
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    moved_db = moved / "engine.db"
+    shutil.copy2(original_db, moved_db)
+    # Simulate a database copied from the previous Windows installation.
+    import sqlite3
+    with sqlite3.connect(moved_db) as conn:
+        conn.execute(
+            "UPDATE reference_sources SET stored_path = ?",
+            (r"D:\\Projects\\OldInstall\\data\\references\\source.csv",),
+        )
+    moved_refs = moved / "references"
+    shutil.copytree(original_refs, moved_refs)
+
+    second = auto_load(moved_db, moved_refs)
+    assert second["errors"] == 0
+    assert all(row["status"] in {"already loaded", "duplicate"} for row in second["files"])
+
+    repaired = vm.list_sources(moved_db)
+    assert repaired["stored_path"].notna().all()
+    for value in repaired["stored_path"]:
+        assert (moved_refs / value).exists()
+
+
+def test_correspondence_import_stores_a_portable_source_path(tmp_path):
+    refs = tmp_path / "references"
+    refs.mkdir()
+    write(refs / "Rev4_structure.csv")
+    write(refs / "Rev5_structure.csv")
+    auto_load(db_path=tmp_path / "engine.db", reference_dir=refs)
+
+    corr = refs / "ISIC_Rev4_to_Rev5_correspondence.csv"
+    pd.DataFrame({
+        "ISIC4code": ["0111"],
+        "ISIC5code": ["0111"],
+    }).to_csv(corr, index=False)
+
+    vm.import_correspondence(
+        corr, "Rev.4", "Rev.5",
+        db_path=tmp_path / "engine.db",
+        reference_dir=refs,
+        store=False,
+    )
+    source = vm.list_sources(tmp_path / "engine.db").query(
+        "kind == 'correspondence'"
+    ).iloc[-1]
+    assert source["stored_path"] == corr.name

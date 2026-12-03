@@ -64,6 +64,29 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
+def _stored_reference_path(path, reference_dir=None) -> str:
+    """Store a reference location relative to the reference root whenever possible."""
+    path = Path(path).resolve()
+    root = Path(reference_dir or config.REFERENCE_DIR).resolve()
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        # Fallback for external callers importing without copying into the reference root.
+        return str(path)
+
+
+def refresh_source_location(digest: str, kind: str, revision: str, path,
+                            reference_dir=None, db_path=None) -> int:
+    """Repair legacy absolute source paths when the matching file is found again."""
+    stored_path = _stored_reference_path(path, reference_dir)
+    with session_scope(db_path) as s:
+        rows = (s.query(ReferenceSource)
+                .filter_by(sha256=digest, kind=kind, revision=revision).all())
+        for row in rows:
+            row.stored_path = stored_path
+        return len(rows)
+
+
 def infer_level(code: str) -> str:
     code = code.strip()
     if code.isalpha():
@@ -206,7 +229,7 @@ def import_structure(path, revision: str, source_url: str = "", version_label: s
     digest = sha256_of(stored)
     with session_scope(db_path) as s:
         src = ReferenceSource(revision=revision, kind="structure", file_name=path.name,
-                              stored_path=str(stored), source_url=source_url,
+                              stored_path=_stored_reference_path(stored, reference_dir), source_url=source_url,
                               version_label=version_label, sha256=digest,
                               rows_imported=len(df), downloaded_on=str(date.today()))
         s.add(src)
@@ -258,7 +281,8 @@ def _corr_text(value):
     return value or None
 
 
-def import_correspondence(path, from_rev: str, to_rev: str, db_path=None) -> int:
+def import_correspondence(path, from_rev: str, to_rev: str, db_path=None,
+                          reference_dir=None, store: bool = True) -> int:
     """Import UNSD class-level correspondence, preserving GSIM metadata and section-prefixed codes.
 
     Supports the official workbook (numeric code + code including section + titles + GSIM
@@ -336,8 +360,20 @@ def import_correspondence(path, from_rev: str, to_rev: str, db_path=None) -> int
 
         # Replace only after every validation has passed; a failed import leaves the previous table intact.
         s.query(Correspondence).filter_by(from_revision=from_rev, to_revision=to_rev).delete()
+        stored = path
+        if store:
+            ref_dir = Path(reference_dir or config.REFERENCE_DIR) / "correspondence"
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            stored = ref_dir / path.name
+            if stored.resolve() != path.resolve():
+                if stored.exists() and sha256_of(stored) != sha256_of(path):
+                    raise FileExistsError(f"A different correspondence file named {stored.name} is already stored.")
+                if not stored.exists():
+                    shutil.copy2(path, stored)
         src = ReferenceSource(revision=f"{from_rev}->{to_rev}", kind="correspondence",
-                              file_name=path.name, sha256=sha256_of(path), rows_imported=len(records),
+                              file_name=path.name,
+                              stored_path=_stored_reference_path(stored, reference_dir),
+                              sha256=sha256_of(stored), rows_imported=len(records),
                               downloaded_on=str(date.today()))
         s.add(src)
         s.flush()
@@ -421,7 +457,7 @@ def import_notes(path, revision: str, db_path=None, reference_dir=None, store: b
                     s.add(ClassificationNote(category_id=ids[code], note_type=kind, text=line))
                     n += 1
                     with_notes.add(code)
-        s.add(ReferenceSource(revision=revision, kind="notes", file_name=path.name, stored_path=str(stored),
+        s.add(ReferenceSource(revision=revision, kind="notes", file_name=path.name, stored_path=_stored_reference_path(stored, reference_dir),
                               sha256=sha256_of(stored), rows_imported=n, downloaded_on=str(date.today())))
     return {"notes_imported": n, "categories_with_notes": len(with_notes), "unknown_codes": sorted(unknown)[:50],
             "unknown_count": len(unknown)}

@@ -1,6 +1,6 @@
 """Module: Reference Data (reference folder status, imports, explorer, traceability)."""
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -8,6 +8,7 @@ import config
 from core import version_manager as vm
 from utils.i18n import tr
 from views._theme import kpi
+import os
 
 C = config.COLORS
 
@@ -81,9 +82,50 @@ def render():
         st.plotly_chart(px.bar(cnt, x="level", y="count", color_discrete_sequence=[C["blue"]]), width="stretch")
     st.subheader("Source traceability")
     src = vm.list_sources()
+
     if not src.empty:
         display = src.copy()
-        display["path_status"] = display["stored_path"].apply(lambda x: "available" if x and Path(x).exists() else "path not available in this installation")
+
+        def check_path_status(value):
+            if pd.isna(value):
+                return "path not available in this installation"
+
+            if not isinstance(value, (str, os.PathLike)):
+                return "path not available in this installation"
+
+            value = str(value).strip()
+
+            if not value:
+                return "path not available in this installation"
+
+            try:
+                candidate = Path(value)
+                # New records are relative to the reference folder. Legacy absolute
+                # Windows paths are kept as historical values until auto_load repairs them.
+                if not candidate.is_absolute() and not PureWindowsPath(value).is_absolute():
+                    candidate = config.REFERENCE_DIR / candidate
+
+                return (
+                    "available"
+                    if candidate.exists()
+                    else "path not available in this installation"
+                )
+            except (OSError, ValueError, TypeError):
+                return "path not available in this installation"
+
+        if "stored_path" in display.columns:
+            display["path_status"] = display["stored_path"].apply(
+                check_path_status
+            )
+        else:
+            display["path_status"] = (
+                "path not available in this installation"
+            )
+
         st.dataframe(display, width="stretch", hide_index=True)
+
     else:
-        st.markdown(f"<p class='empty'>{tr('No source recorded.')}</p>", unsafe_allow_html=True)
+        st.markdown(
+            f"<p class='empty'>{tr('No source recorded.')}</p>",
+            unsafe_allow_html=True
+        )
