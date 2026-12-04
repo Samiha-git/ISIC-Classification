@@ -1,4 +1,5 @@
 """Streamlit view for Module 1 (individual + bulk). Logic lives in core/."""
+import json
 import pandas as pd
 import streamlit as st
 from utils.i18n import tr
@@ -78,42 +79,86 @@ def individual():
 
 
 def bulk():
-    up = st.file_uploader("Excel or CSV file", type=["csv", "xlsx", "xls"])
-    if not up:
+    st.markdown("#### Run a new bulk classification")
+    up = st.file_uploader("Excel or CSV file", type=["csv", "xlsx", "xls"], key="bulk_upload")
+    if up is not None:
+        try:
+            df = read_dataset(up)
+        except Exception as e:
+            st.error(str(e))
+            df = None
+        if df is not None:
+            st.dataframe(df.head(20), width="stretch")
+            if len(df.columns) == 0:
+                st.warning("The uploaded file has no columns to classify.")
+            else:
+                c = st.columns(4)
+                id_col = c[0].selectbox("Business identifier", df.columns)
+                desc_col = c[1].selectbox("Activity description", df.columns,
+                                          index=min(1, len(df.columns) - 1))
+                rev = c[2].selectbox("ISIC revision", config.SUPPORTED_REVISIONS, key="b_rev")
+                lang = c[3].selectbox("Language", list(LANGS), key="b_lang")
+                top_k = st.slider("Candidates per record", 1, 5, 3, key="b_k")
+                min_s = st.slider("Minimum similarity (below = inconclusive)", 0.1, 0.9, 0.25, 0.05)
+                if st.button("Run classification", type="primary", key="run_bulk_classification"):
+                    eng = _engine(rev)
+                    if eng:
+                        bar = st.progress(0.0)
+                        res = classify_dataframe(eng, df, id_col, desc_col, LANGS[lang],
+                                                 top_k, min_s, bar.progress)
+                        job_id, _ = audit.record_job(
+                            res, "bulk", rev, LANGS[lang],
+                            {"top_k": top_k, "min_score": min_s, "file": up.name}, len(df))
+                        st.session_state["bulk_saved_job"] = job_id
+                        bar.progress(1.0)
+                        st.success(f"Bulk classification saved (job #{job_id}).")
+
+    # Results are reloaded from the database on every visit/rerun. They are not
+    # dependent on the uploaded file or the transient Streamlit session state.
+    jobs = audit.list_bulk_jobs()
+    if not jobs:
+        st.info("No saved bulk classification is available yet. Upload a file above to start.")
         return
-    try:
-        df = read_dataset(up)
-    except Exception as e:
-        st.error(str(e))
+
+    labels = {}
+    for job in jobs:
+        created = job["created_at"].strftime("%Y-%m-%d %H:%M") if job["created_at"] else "Date unavailable"
+        try:
+            params = json.loads(job["parameters"] or "{}")
+        except (TypeError, ValueError):
+            params = {}
+        filename = params.get("file", "Bulk file")
+        labels[job["id"]] = (f"#{job['id']} · {created} · ISIC {job['isic_revision']} · "
+                             f"{filename} · {job['n_records']} records")
+
+    job_ids = [job["id"] for job in jobs]
+    if st.session_state.get("bulk_saved_job") not in job_ids:
+        st.session_state["bulk_saved_job"] = job_ids[0]
+    selected_job = st.selectbox(
+        "Saved bulk classifications", job_ids,
+        format_func=lambda job_id: labels.get(job_id, f"Job #{job_id}"),
+        key="bulk_saved_job")
+    selected_meta = next(job for job in jobs if job["id"] == selected_job)
+    res = audit.bulk_job_results(selected_job)
+    st.markdown("#### Classification results")
+    st.caption(f"Saved job #{selected_job} · ISIC {selected_meta['isic_revision']} · "
+               f"{selected_meta['n_records']} source records. Expert decisions are refreshed from the database.")
+    if res.empty:
+        st.warning("This saved bulk job has no result rows.")
         return
-    st.dataframe(df.head(20), width="stretch")
-    c = st.columns(4)
-    id_col = c[0].selectbox("Business identifier", df.columns)
-    desc_col = c[1].selectbox("Activity description", df.columns, index=min(1, len(df.columns) - 1))
-    rev = c[2].selectbox("ISIC revision", config.SUPPORTED_REVISIONS, key="b_rev")
-    lang = c[3].selectbox("Language", list(LANGS), key="b_lang")
-    top_k = st.slider("Candidates per record", 1, 5, 3, key="b_k")
-    min_s = st.slider("Minimum similarity (below = inconclusive)", 0.1, 0.9, 0.25, 0.05)
-    if st.button("Run classification", type="primary"):
-        eng = _engine(rev)
-        if eng:
-            bar = st.progress(0.0)
-            res = classify_dataframe(eng, df, id_col, desc_col, LANGS[lang], top_k, min_s, bar.progress)
-            audit.record_job(res, "bulk", rev, LANGS[lang], {"top_k": top_k, "min_score": min_s, "file": up.name}, len(df))
-            st.session_state["bulk"] = res
-            bar.progress(1.0)
-    if "bulk" in st.session_state:
-        res = st.session_state["bulk"][OUTPUT_COLUMNS]
-        top = res[(res["Candidate_Rank"] == 1) | res["Candidate_Rank"].isna()]
-        m = st.columns(3)
-        m[0].metric("Records", len(top))
-        m[1].metric("With a proposal", int(top["Proposed_ISIC_Code"].notna().sum()))
-        m[2].metric("Inconclusive", int(top["Proposed_ISIC_Code"].isna().sum()))
-        st.dataframe(res, width="stretch", hide_index=True)
-        d1, d2 = st.columns(2)
-        d1.download_button("Download CSV", to_csv_bytes(res), "isic_classification.csv", "text/csv")
-        d2.download_button("Download Excel", to_excel_bytes(res), "isic_classification.xlsx")
-        st.caption("Bulk results are suggestions (status 'suggested'). Review them in Classification Validation → Expert review queue.")
+
+    top = res[(res["Candidate_Rank"] == 1) | res["Candidate_Rank"].isna()]
+    m = st.columns(3)
+    m[0].metric("Records", len(top))
+    m[1].metric("With a proposal", int(top["Proposed_ISIC_Code"].notna().sum()))
+    m[2].metric("Inconclusive", int(top["Proposed_ISIC_Code"].isna().sum()))
+    st.dataframe(res, width="stretch", hide_index=True)
+    d1, d2 = st.columns(2)
+    d1.download_button("Download CSV", to_csv_bytes(res),
+                       f"isic_classification_job_{selected_job}.csv", "text/csv")
+    d2.download_button("Download Excel", to_excel_bytes(res),
+                       f"isic_classification_job_{selected_job}.xlsx")
+    st.caption("Bulk results are suggestions (status 'suggested'). Review them in Classification Validation → Expert review queue.")
 
 
 def render():

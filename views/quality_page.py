@@ -1,4 +1,5 @@
 """Streamlit views for Module 3: validation (dataset checks + expert review) and quality dashboard."""
+import json
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -35,12 +36,60 @@ def dist_chart(rec, lk, level, top=20):
 
 def render_quality():
     st.subheader("Data Quality & Reports")
-    rec = quality.records(quality.results_frame())
-    if rec.empty:
-        st.info("No classification results yet. Indicators appear once records have been processed.")
+
+    # Use the same persisted Bulk Job inventory as Classification and Validation.
+    jobs = audit.list_bulk_jobs()
+    if not jobs:
+        st.info("No saved bulk classification is available yet. Run a Bulk Classification first.")
         return
+
+    labels = {}
+    for job in jobs:
+        created = job["created_at"].strftime("%Y-%m-%d %H:%M") if job["created_at"] else "Date unavailable"
+        try:
+            params = json.loads(job["parameters"] or "{}")
+        except (TypeError, ValueError):
+            params = {}
+        filename = params.get("file", "Bulk file")
+        labels[job["id"]] = (
+            f"#{job['id']} · {created} · ISIC {job['isic_revision']} · "
+            f"{filename} · {job['n_records']} records"
+        )
+
+    job_ids = [job["id"] for job in jobs]
+    if st.session_state.get("dq_selected_job") not in job_ids:
+        st.session_state["dq_selected_job"] = job_ids[0]
+    selected_job = st.selectbox(
+        "Select Bulk Classification Job",
+        job_ids,
+        format_func=lambda job_id: labels.get(job_id, f"Job #{job_id}"),
+        key="dq_selected_job",
+    )
+
+    all_results = quality.results_frame()
+    job_results = all_results[all_results.job_id.eq(selected_job)].copy()
+    rec = quality.records(job_results)
+    selected_meta = next(job for job in jobs if job["id"] == selected_job)
+    st.caption(
+        f"Selected job #{selected_job} · ISIC {selected_meta['isic_revision']} · "
+        f"{len(rec):,} activities from {selected_meta['n_records']:,} source records."
+    )
+    if rec.empty:
+        st.info("No classification results are stored for this Bulk Job.")
+        return
+
     validator, lk = CodeValidator.from_db(), quality.lookup()
-    k = quality.kpis(rec, validator, me.mapping_stats())
+    # Mapping coverage is intentionally excluded here: mapping jobs are independent
+    # workflows and must not be mixed into the selected classification Bulk Job.
+    k = quality.kpis(rec, validator, mapping={})
+    ordered_results = job_results.sort_values("id").copy()
+    starts = ordered_results.candidate_rank.isna() | ordered_results.candidate_rank.eq(1)
+    ordered_results["_activity_no"] = starts.cumsum()
+    candidate_counts = ordered_results.groupby("_activity_no").size()
+    k["Average candidates per activity"] = (
+        f"{candidate_counts.mean():.2f}" if not candidate_counts.empty else "—"
+    )
+    k["Records with multiple candidates"] = int((candidate_counts > 1).sum())
     items = list(k.items())
     for row in (items[:5], items[5:]):
         cols = st.columns(5)
@@ -59,11 +108,28 @@ def render_quality():
         st.plotly_chart(fig, width="stretch") if fig else st.caption("No data.")
     out = rec.copy()
     out["machine_title"] = [lk.get((r, c), (None, None, None))[2] for r, c in zip(out.revision, out.machine_code)]
+    # Include only audit events belonging to this Job's classification result IDs.
+    result_ids = set(job_results.id.astype(int).tolist())
+    history = quality.load_history()
+    if not history.empty:
+        history = history[
+            history.Object.eq("classification")
+            & pd.to_numeric(history.Object_ID, errors="coerce").isin(result_ids)
+        ].copy()
+    candidate_report = job_results.copy()
+    candidate_report["Proposed_title"] = [
+        lk.get((rev, code), (None, None, ""))[2]
+        for rev, code in zip(candidate_report.isic_revision, candidate_report.proposed_code)
+    ]
     sheets = {"Summary": pd.DataFrame(list(k.items()), columns=["Indicator", "Value"]),
               "By_Section": quality.distribution(rec, lk, "section"),
               "By_Division": quality.distribution(rec, lk, "division"),
-              "Records": out, "Audit_Trail": quality.load_history()}
-    st.download_button("Download quality report (Excel)", to_excel_multi(sheets), "isic_quality_report.xlsx")
+              "Records": out, "Candidates": candidate_report, "Audit_Trail": history}
+    st.download_button(
+        "Download quality report (Excel)",
+        to_excel_multi(sheets),
+        f"isic_quality_report_job_{selected_job}.xlsx",
+    )
 
 
 def _dataset_tab():
@@ -126,18 +192,48 @@ def _dataset_tab():
 
 
 def _review_tab():
+    # Validation is scoped to one persisted Bulk job at a time, using the same
+    # job inventory and identifiers as ISIC Classification -> Bulk.
+    jobs = audit.list_bulk_jobs()
+    if not jobs:
+        st.info("No saved bulk classification is available for expert review.")
+        return
+
+    labels = {}
+    for job in jobs:
+        created = job["created_at"].strftime("%Y-%m-%d %H:%M") if job["created_at"] else "Date unavailable"
+        try:
+            params = json.loads(job["parameters"] or "{}")
+        except (TypeError, ValueError):
+            params = {}
+        filename = params.get("file", "Bulk file")
+        labels[job["id"]] = (f"#{job['id']} · {created} · ISIC {job['isic_revision']} · "
+                             f"{filename} · {job['n_records']} records")
+
+    job_ids = [job["id"] for job in jobs]
+    if st.session_state.get("rq_selected_job") not in job_ids:
+        st.session_state["rq_selected_job"] = job_ids[0]
+    selected_job = st.selectbox(
+        "Select Bulk Classification Job", job_ids,
+        format_func=lambda job_id: labels.get(job_id, f"Job #{job_id}"),
+        key="rq_selected_job",
+    )
+
     rec = quality.records(quality.results_frame())
+    rec = rec[rec.job_id.eq(selected_job)].copy()
     pend = rec[rec.status.eq("pending") & rec.machine_code.notna()]
+    st.caption(f"Selected job #{selected_job} · {len(rec):,} activities · "
+               f"{len(pend):,} pending activities. Decisions are saved independently for each job.")
     if pend.empty:
-        st.info("No pending proposals.")
+        st.info("No pending proposals for the selected Bulk job.")
     else:
         lk = quality.lookup()
         c = st.columns(2)
-        conf = c[0].multiselect("Confidence", ["High", "Medium", "Low"], ["Medium", "Low"], key="rq_confidence")
-        page_size = c[1].selectbox("Rows per page", [100, 250, 500, 1000], index=3, key="rq_page_size")
+        conf = c[0].multiselect("Confidence", ["High", "Medium", "Low"], ["Medium", "Low"], key=f"rq_confidence_{selected_job}")
+        page_size = c[1].selectbox("Rows per page", [100, 250, 500, 1000], index=3, key=f"rq_page_size_{selected_job}")
         filtered = pend[pend.confidence.isin(conf)].copy()
         if filtered.empty:
-            st.info("No pending proposals match the selected confidence filters.")
+            st.info("No pending proposals in this job match the selected confidence filters.")
             with st.expander("Audit trail"):
                 h = quality.load_history()
                 st.dataframe(h, width="stretch", hide_index=True)
@@ -145,18 +241,19 @@ def _review_tab():
                     st.download_button("Download audit trail", to_csv_bytes(h), "audit_trail.csv", "text/csv")
             return
         total_pages = max(1, (len(filtered) + int(page_size) - 1) // int(page_size))
-        saved_page = min(max(int(st.session_state.get("rq_page", 1)), 1), total_pages)
-        st.session_state["rq_page"] = saved_page
+        page_key = f"rq_page_{selected_job}"
+        saved_page = min(max(int(st.session_state.get(page_key, 1)), 1), total_pages)
+        st.session_state[page_key] = saved_page
 
         # Use button-driven navigation only. A keyed selectbox can retain a stale value
         # across reruns and overwrite the page index changed by Previous / Next.
         nav = st.columns([1, 2, 1])
         if nav[0].button("← Previous", disabled=saved_page <= 1, key="rq_prev"):
-            st.session_state["rq_page"] = saved_page - 1
+            st.session_state[page_key] = saved_page - 1
             st.rerun()
         nav[1].markdown(f"**Page {saved_page} / {total_pages}**")
         if nav[2].button("Next →", disabled=saved_page >= total_pages, key="rq_next"):
-            st.session_state["rq_page"] = saved_page + 1
+            st.session_state[page_key] = saved_page + 1
             st.rerun()
 
         selected_page = saved_page
@@ -166,12 +263,12 @@ def _review_tab():
             f"({len(pend):,} pending before confidence filter)."
         )
         v["Proposed_title"] = [lk.get((r, c_), (None, None, ""))[2] for r, c_ in zip(v.revision, v.machine_code)]
-        allsel = st.checkbox("Select all on this page", key=f"rq_all_{selected_page}_{page_size}_{len(filtered)}")
+        allsel = st.checkbox("Select all on this page", key=f"rq_all_{selected_job}_{selected_page}_{page_size}_{len(filtered)}")
         view = v[["result_id", "business_id", "original", "machine_code", "Proposed_title", "confidence"]].copy()
         view.insert(0, "Select", allsel)
         ed = st.data_editor(
             view, hide_index=True, width="stretch",
-            key=f"rq_editor_{selected_page}_{page_size}_{len(v)}_{int(v.result_id.iloc[0])}_{int(v.result_id.iloc[-1])}",
+            key=f"rq_editor_{selected_job}_{selected_page}_{page_size}_{len(v)}_{int(v.result_id.iloc[0])}_{int(v.result_id.iloc[-1])}",
             disabled=[col for col in view.columns if col != "Select"],
         )
         ids = ed.loc[ed.Select, "result_id"].astype(int).tolist()
@@ -194,7 +291,7 @@ def _review_tab():
         if options:
             chosen_record_id = st.selectbox(
                 "Activity for candidate-level review", list(options),
-                format_func=lambda rid: options[rid], key=f"rq_candidate_record_{selected_page}")
+                format_func=lambda rid: options[rid], key=f"rq_candidate_record_{selected_job}_{selected_page}")
             candidates = quality.candidates_for_record(chosen_record_id)
             if not candidates.empty:
                 candidates = candidates.copy()

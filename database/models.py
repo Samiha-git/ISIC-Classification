@@ -132,7 +132,7 @@ class ValidationHistory(Base):
     at = Column(DateTime, default=datetime.utcnow)
     object_type = Column(String(20))  # classification|mapping
     object_id = Column(Integer)
-    action = Column(String(20))  # accept|modify|reject|not_selected
+    action = Column(String(10))  # accept|modify|reject
     old_value = Column(String(50))
     new_value = Column(String(50))
     expert = Column(String(100))

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import pandas as pd
 from database.database import session_scope
-from database.models import ClassificationJob, ClassificationResult, ValidationHistory
+from database.models import (ClassificationJob, ClassificationResult, IsicCategory, ValidationHistory)
 
 
 def _none(v):
@@ -32,6 +32,55 @@ def record_job(df: pd.DataFrame, job_type: str, revision: str, language: str, pa
         s.add_all(objs)
         s.flush()
         return job.id, [o.id for o in objs]
+
+
+def list_bulk_jobs(db_path=None) -> list[dict]:
+    """Return saved bulk-classification jobs, newest first, for restoring the UI."""
+    with session_scope(db_path) as s:
+        jobs = (s.query(ClassificationJob)
+                .filter(ClassificationJob.job_type == "bulk")
+                .order_by(ClassificationJob.created_at.desc(), ClassificationJob.id.desc())
+                .all())
+        return [{
+            "id": j.id,
+            "created_at": j.created_at,
+            "isic_revision": j.isic_revision,
+            "language": j.language,
+            "n_records": j.n_records,
+            "status": j.status,
+            "parameters": j.parameters,
+        } for j in jobs]
+
+
+def bulk_job_results(job_id: int, db_path=None) -> pd.DataFrame:
+    """Rebuild a bulk output table from persisted rows, including current expert decisions."""
+    from core.classification_engine import OUTPUT_COLUMNS
+
+    with session_scope(db_path) as s:
+        job = s.get(ClassificationJob, int(job_id))
+        if job is None or job.job_type != "bulk":
+            raise ValueError(f"Bulk classification job {job_id} was not found.")
+        rows = (s.query(ClassificationResult)
+                .filter(ClassificationResult.job_id == int(job_id))
+                .order_by(ClassificationResult.id)
+                .all())
+        titles = {c.code: c.title for c in
+                  s.query(IsicCategory).filter(IsicCategory.revision == job.isic_revision).all()}
+        data = [{
+            "Business_ID": r.business_id,
+            "Original_Activity_Description": r.original_description,
+            "Normalized_Description": r.normalized_description,
+            "ISIC_Version": r.isic_revision,
+            "Proposed_ISIC_Code": r.proposed_code,
+            "ISIC_Class_Title": titles.get(r.proposed_code),
+            "Candidate_Rank": r.candidate_rank,
+            "Similarity_Score": r.similarity_score,
+            "Confidence_Level": r.confidence_level,
+            "Classification_Rationale": r.rationale,
+            "Validation_Status": r.validation_status,
+            "Validated_ISIC_Code": r.validated_code,
+        } for r in rows]
+    return pd.DataFrame(data, columns=OUTPUT_COLUMNS)
 
 
 def record_decision(result_id: int, action: str, new_code: str | None = None, expert: str = "",

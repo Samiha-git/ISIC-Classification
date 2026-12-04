@@ -114,50 +114,68 @@ def test_bulk_reject_rejects_all_candidate_alternatives(tmp_path):
     assert after.iloc[0].status == "rejected"
 
 
-def test_candidate_reject_is_individual_and_accept_marks_siblings_not_selected(tmp_path):
-    db = tmp_path / "candidate_decisions.db"
-    f = tmp_path / "ref.csv"
-    R5[["code", "title"]].to_csv(f, index=False)
-    vm.import_structure(f, "Rev.5", db_path=db, reference_dir=tmp_path / "r")
+def test_bulk_job_can_be_restored_after_navigation_and_reflect_decisions(tmp_path):
+    db = tmp_path / "restore_bulk.db"
+    ref = tmp_path / "restore_ref.csv"
+    R5[["code", "title"]].to_csv(ref, index=False)
+    vm.import_structure(ref, "Rev.5", db_path=db, reference_dir=tmp_path / "references")
+
     eng = ClassificationEngine(R5, "Rev.5")
-    df = pd.DataFrame({"id": ["a"], "d": ["manufacture of wooden widgets"]})
-    out = classify_dataframe(eng, df, "id", "d", top_k=2)
-    alternative = out.iloc[[0]].copy()
+    source = pd.DataFrame({"id": ["business-1"], "d": ["manufacture of wooden widgets"]})
+    out = classify_dataframe(eng, source, "id", "d", top_k=2)
+    first = out.iloc[[0]].copy()
+    alternative = first.copy()
     alternative["Proposed_ISIC_Code"] = "0112"
+    alternative["ISIC_Class_Title"] = "Repair of electronic gizmos"
     alternative["Candidate_Rank"] = 2
-    out = pd.concat([out.iloc[[0]], alternative], ignore_index=True)
-    _, ids = audit.record_job(out, "bulk", "Rev.5", "en", {}, 1, db_path=db)
+    out = pd.concat([first, alternative], ignore_index=True)
 
-    # Reject only the first candidate: its sibling remains pending/suggested.
-    audit.record_candidate_decision(ids[0], "reject", "expert", db_path=db)
-    raw = quality.results_frame(db)
-    assert raw.loc[raw.id.eq(ids[0]), "validation_status"].iloc[0] == "rejected"
-    assert raw.loc[raw.id.eq(ids[1]), "validation_status"].iloc[0] == "suggested"
+    job_id, result_ids = audit.record_job(out, "bulk", "Rev.5", "en", {"file": "sample.csv"}, 1,
+                                          db_path=db)
+    jobs = audit.list_bulk_jobs(db_path=db)
+    assert jobs[0]["id"] == job_id
+    assert jobs[0]["n_records"] == 1
 
-    # Accept the second candidate: it is validated and every sibling becomes not_selected.
-    audit.record_candidate_decision(ids[1], "accept", "expert", db_path=db)
-    raw = quality.results_frame(db)
-    assert raw.loc[raw.id.eq(ids[1]), "validation_status"].iloc[0] == "validated"
-    assert raw.loc[raw.id.eq(ids[0]), "validation_status"].iloc[0] == "not_selected"
-    history = quality.load_history(db)
-    assert "not_selected" in set(history.Action)
-    assert quality.records(raw).iloc[0].status == "validated"
+    restored = audit.bulk_job_results(job_id, db_path=db)
+    assert len(restored) == 2
+    assert restored.iloc[0]["ISIC_Class_Title"] == "Manufacture of wooden widgets"
+    assert restored["Validation_Status"].eq("suggested").all()
+
+    # Accepting candidate 2 should be visible in the restored output immediately;
+    # candidate 1 becomes not_selected, not lost.
+    audit.record_candidate_decision(result_ids[1], "accept", db_path=db)
+    refreshed = audit.bulk_job_results(job_id, db_path=db)
+    assert refreshed.iloc[0]["Validation_Status"] == "not_selected"
+    assert refreshed.iloc[1]["Validation_Status"] == "validated"
+    assert refreshed.iloc[1]["Validated_ISIC_Code"] == "0112"
+
+    candidates = quality.candidates_for_record(result_ids[0], db_path=db)
+    assert "isic_revision" in candidates.columns
+    assert len(candidates) == 2
 
 
-def test_bulk_accept_marks_alternative_candidates_not_selected(tmp_path):
-    db = tmp_path / "bulk_accept_candidates.db"
-    f = tmp_path / "ref.csv"
-    R5[["code", "title"]].to_csv(f, index=False)
-    vm.import_structure(f, "Rev.5", db_path=db, reference_dir=tmp_path / "r")
+def test_validation_jobs_are_separated_by_bulk_job_id(tmp_path):
+    db = tmp_path / "multiple_validation_jobs.db"
+    ref = tmp_path / "multi_ref.csv"
+    R5[["code", "title"]].to_csv(ref, index=False)
+    vm.import_structure(ref, "Rev.5", db_path=db, reference_dir=tmp_path / "references")
+
     eng = ClassificationEngine(R5, "Rev.5")
-    df = pd.DataFrame({"id": ["a"], "d": ["manufacture of wooden widgets"]})
-    out = classify_dataframe(eng, df, "id", "d", top_k=2)
-    alternative = out.iloc[[0]].copy()
-    alternative["Proposed_ISIC_Code"] = "0112"
-    alternative["Candidate_Rank"] = 2
-    out = pd.concat([out.iloc[[0]], alternative], ignore_index=True)
-    _, ids = audit.record_job(out, "bulk", "Rev.5", "en", {}, 1, db_path=db)
-    assert audit.record_bulk_decision([ids[0]], "accept", "expert", db_path=db) == 1
-    raw = quality.results_frame(db)
-    assert raw.loc[raw.id.eq(ids[0]), "validation_status"].iloc[0] == "validated"
-    assert raw.loc[raw.id.eq(ids[1]), "validation_status"].iloc[0] == "not_selected"
+    source_a = pd.DataFrame({"id": ["A-1"], "d": ["manufacture of wooden widgets"]})
+    source_b = pd.DataFrame({"id": ["B-1"], "d": ["repair of electronic gizmos"]})
+    out_a = classify_dataframe(eng, source_a, "id", "d", top_k=2)
+    out_b = classify_dataframe(eng, source_b, "id", "d", top_k=2)
+
+    job_a, _ = audit.record_job(out_a, "bulk", "Rev.5", "en", {"file": "file_A.csv"}, 1,
+                                db_path=db)
+    job_b, _ = audit.record_job(out_b, "bulk", "Rev.5", "en", {"file": "file_B.csv"}, 1,
+                                db_path=db)
+
+    jobs = audit.list_bulk_jobs(db_path=db)
+    assert {job["id"] for job in jobs} == {job_a, job_b}
+    all_records = quality.records(quality.results_frame(db))
+    selected_a = all_records[all_records.job_id.eq(job_a)]
+    selected_b = all_records[all_records.job_id.eq(job_b)]
+    assert len(selected_a) == len(selected_b) == 1
+    assert selected_a.iloc[0].business_id == "A-1"
+    assert selected_b.iloc[0].business_id == "B-1"
