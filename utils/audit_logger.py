@@ -61,6 +61,54 @@ def record_decision(result_id: int, action: str, new_code: str | None = None, ex
         return r.validation_status
 
 
+def record_candidate_decision(result_id: int, action: str, expert: str = "",
+                              comment: str = "", db_path=None) -> str:
+    """Decide one candidate: reject only it, or accept it and mark its siblings not_selected."""
+    if action not in ("accept", "reject"):
+        raise ValueError("Candidate action must be accept or reject")
+    with session_scope(db_path) as s:
+        chosen = s.get(ClassificationResult, int(result_id))
+        if chosen is None:
+            raise ValueError("Unknown result id")
+        if not chosen.proposed_code:
+            raise ValueError("This candidate has no proposed ISIC code.")
+
+        rows = (s.query(ClassificationResult)
+                .filter(ClassificationResult.job_id == chosen.job_id)
+                .order_by(ClassificationResult.id).all())
+        groups, current = [], []
+        for row in rows:
+            if row.candidate_rank is None or row.candidate_rank == 1:
+                if current:
+                    groups.append(current)
+                current = [row]
+            elif current:
+                current.append(row)
+        if current:
+            groups.append(current)
+        group = next((g for g in groups if any(r.id == chosen.id for r in g)), [chosen])
+
+        old = chosen.validated_code or chosen.proposed_code
+        if action == "reject":
+            chosen.validation_status, chosen.validated_code = "rejected", None
+            s.add(ValidationHistory(object_type="classification", object_id=chosen.id, action="reject",
+                                    old_value=old, new_value=None, expert=expert, comment=comment))
+        else:
+            chosen.validation_status, chosen.validated_code = "validated", chosen.proposed_code
+            s.add(ValidationHistory(object_type="classification", object_id=chosen.id, action="accept",
+                                    old_value=old, new_value=chosen.proposed_code, expert=expert, comment=comment))
+            for sibling in group:
+                if sibling.id == chosen.id or not sibling.proposed_code:
+                    continue
+                sibling_old = sibling.validated_code or sibling.proposed_code
+                if sibling.validation_status != "not_selected":
+                    sibling.validation_status, sibling.validated_code = "not_selected", None
+                    s.add(ValidationHistory(object_type="classification", object_id=sibling.id, action="not_selected",
+                                            old_value=sibling_old, new_value=None, expert=expert,
+                                            comment=comment or "Another candidate was accepted for this activity."))
+        return chosen.validation_status
+
+
 def dashboard_stats(db_path=None) -> dict:
     """Real counts computed from stored results (one record = rank-1 row with its alternatives)."""
     from core import quality
@@ -111,6 +159,14 @@ def record_bulk_decision(result_ids: list[int], action: str, expert: str = "", c
                     chosen.validation_status, chosen.validated_code = "validated", chosen.proposed_code
                     s.add(ValidationHistory(object_type="classification", object_id=chosen.id, action="accept",
                                             old_value=old, new_value=chosen.proposed_code, expert=expert, comment=comment))
+                    for sibling in group[1:]:
+                        if not sibling.proposed_code or sibling.validation_status == "not_selected":
+                            continue
+                        sibling_old = sibling.validated_code or sibling.proposed_code
+                        sibling.validation_status, sibling.validated_code = "not_selected", None
+                        s.add(ValidationHistory(object_type="classification", object_id=sibling.id, action="not_selected",
+                                                old_value=sibling_old, new_value=None, expert=expert,
+                                                comment=comment or "Rank-1 candidate accepted in bulk review."))
                 else:
                     for row in group:
                         if not row.proposed_code:

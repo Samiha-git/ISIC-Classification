@@ -91,13 +91,33 @@ def _dataset_tab():
         eng = ClassificationEngine.from_db(rev) if cross and cc != none else None
         res, summ = validate_dataset(df, idc, dc, None if cc == none else cc, rev, CodeValidator.from_db(), engine=eng)
         st.session_state["val"] = (res, summ)
+        st.session_state["val_page"] = 1
     if "val" in st.session_state:
         res, summ = st.session_state["val"]
         cols = st.columns(5)
         for i, (name, val) in enumerate(summ.items()):
             cols[i % 5].metric(name, "—" if val is None else val)
-        only = st.checkbox("Show only records needing expert review", True)
-        st.dataframe(res[res.Needs_Expert_Review] if only else res, width="stretch", hide_index=True)
+        only = st.checkbox("Show only records needing expert review", True, key="val_only_review")
+        displayed = res[res.Needs_Expert_Review].copy() if only else res.copy()
+
+        # Paginate the displayed validation table without truncating the underlying result.
+        pc = st.columns([2, 1, 2, 1])
+        page_size = pc[0].selectbox("Rows per page", [100, 250, 500, 1000], index=3, key="val_page_size")
+        total_pages = max(1, (len(displayed) + int(page_size) - 1) // int(page_size))
+        page = min(max(int(st.session_state.get("val_page", 1)), 1), total_pages)
+        st.session_state["val_page"] = page
+        if pc[1].button("← Previous", disabled=page <= 1, key="val_prev"):
+            st.session_state["val_page"] = page - 1
+            st.rerun()
+        pc[2].markdown(f"**Page {page} / {total_pages}**")
+        if pc[3].button("Next →", disabled=page >= total_pages, key="val_next"):
+            st.session_state["val_page"] = page + 1
+            st.rerun()
+
+        start = (page - 1) * int(page_size)
+        end = min(start + int(page_size), len(displayed))
+        st.caption(f"Showing records {start + 1 if len(displayed) else 0:,}–{end:,} of {len(displayed):,} displayed records ({len(res):,} total validated records).")
+        st.dataframe(displayed.iloc[start:end], width="stretch", hide_index=True)
         d = st.columns(2)
         d[0].download_button("Download CSV", to_csv_bytes(res), "validation_results.csv", "text/csv")
         d[1].download_button("Download report (Excel)", to_excel_multi(
@@ -126,21 +146,20 @@ def _review_tab():
             return
         total_pages = max(1, (len(filtered) + int(page_size) - 1) // int(page_size))
         saved_page = min(max(int(st.session_state.get("rq_page", 1)), 1), total_pages)
+        st.session_state["rq_page"] = saved_page
 
+        # Use button-driven navigation only. A keyed selectbox can retain a stale value
+        # across reruns and overwrite the page index changed by Previous / Next.
         nav = st.columns([1, 2, 1])
         if nav[0].button("← Previous", disabled=saved_page <= 1, key="rq_prev"):
             st.session_state["rq_page"] = saved_page - 1
             st.rerun()
-        selected_page = nav[1].selectbox(
-            "Page", options=list(range(1, total_pages + 1)), index=saved_page - 1,
-            format_func=lambda p: f"Page {p} / {total_pages}",
-            key=f"rq_page_selector_{page_size}_{len(filtered)}_{'-'.join(conf)}",
-        )
-        st.session_state["rq_page"] = int(selected_page)
+        nav[1].markdown(f"**Page {saved_page} / {total_pages}**")
         if nav[2].button("Next →", disabled=saved_page >= total_pages, key="rq_next"):
-            st.session_state["rq_page"] = min(saved_page + 1, total_pages)
+            st.session_state["rq_page"] = saved_page + 1
             st.rerun()
 
+        selected_page = saved_page
         v, meta = quality.paginate_records(filtered, selected_page, int(page_size))
         st.caption(
             f"Showing records {meta['start']:,}–{meta['end']:,} of {meta['total']:,} pending records "
@@ -167,6 +186,43 @@ def _review_tab():
             n = audit.record_bulk_decision(ids, "reject", expert, comment)
             st.success(tr("{n} decision(s) recorded.").format(n=n))
             st.rerun()
+        st.caption("Bulk rejection applies to every candidate of each selected activity. Use the candidate review below for an individual decision.")
+
+        # Candidate-level review: one activity is selected, then its alternatives are decided independently.
+        options = {int(row.result_id): f"{row.business_id} — {str(row.original)[:90]}"
+                   for row in v.itertuples() if pd.notna(row.result_id)}
+        if options:
+            chosen_record_id = st.selectbox(
+                "Activity for candidate-level review", list(options),
+                format_func=lambda rid: options[rid], key=f"rq_candidate_record_{selected_page}")
+            candidates = quality.candidates_for_record(chosen_record_id)
+            if not candidates.empty:
+                candidates = candidates.copy()
+                candidates["Candidate"] = candidates.candidate_rank.fillna(1).astype(int)
+                candidates["Proposed_title"] = [
+                    lk.get((rev, code), (None, None, ""))[2]
+                    for rev, code in zip(candidates.isic_revision, candidates.proposed_code)
+                ]
+                candidates["Status"] = candidates.validation_status.fillna("suggested")
+                st.dataframe(candidates[["id", "Candidate", "proposed_code", "Proposed_title",
+                                         "similarity_score", "confidence_level", "Status", "validated_code"]],
+                             width="stretch", hide_index=True)
+                candidate_ids = candidates.id.astype(int).tolist()
+                candidate_choice = st.selectbox(
+                    "Candidate to decide", candidate_ids,
+                    format_func=lambda rid: (
+                        f"Candidate {int(candidates.loc[candidates.id.eq(rid), 'candidate_rank'].fillna(1).iloc[0])} — "
+                        f"{candidates.loc[candidates.id.eq(rid), 'proposed_code'].iloc[0]}"),
+                    key=f"rq_candidate_choice_{chosen_record_id}")
+                ca = st.columns(2)
+                if ca[0].button("Accept this candidate", key=f"rq_candidate_accept_{chosen_record_id}"):
+                    audit.record_candidate_decision(candidate_choice, "accept", expert, comment)
+                    st.success("Candidate accepted; other candidates marked Not selected.")
+                    st.rerun()
+                if ca[1].button("Reject this candidate", key=f"rq_candidate_reject_{chosen_record_id}"):
+                    audit.record_candidate_decision(candidate_choice, "reject", expert, comment)
+                    st.success("Only the selected candidate was rejected; other candidates remain unchanged.")
+                    st.rerun()
         st.caption("For a corrected code, use Modify on the individual classification page.")
     with st.expander("Audit trail"):
         h = quality.load_history()

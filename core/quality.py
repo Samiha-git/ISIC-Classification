@@ -43,6 +43,21 @@ def records(df: pd.DataFrame) -> pd.DataFrame:
     return a.reset_index()[REC_COLS]
 
 
+def candidates_for_record(result_id: int, db_path=None) -> pd.DataFrame:
+    """Return all candidate proposals belonging to the source activity identified by result_id."""
+    d = results_frame(db_path)
+    cols = ["id", "candidate_rank", "isic_revision", "proposed_code", "similarity_score",
+            "confidence_level", "validation_status", "validated_code", "rationale"]
+    if d.empty or int(result_id) not in set(d.id.astype(int)):
+        return pd.DataFrame(columns=cols)
+    d = d.sort_values("id").copy()
+    starts = d.candidate_rank.isna() | d.candidate_rank.eq(1)
+    d["_record_no"] = starts.groupby(d.job_id).cumsum()
+    target = d.loc[d.id.astype(int).eq(int(result_id))].iloc[0]
+    group = d[(d.job_id == target.job_id) & (d._record_no == target._record_no)]
+    return group.reindex(columns=cols).reset_index(drop=True)
+
+
 def lookup(db_path=None) -> dict:
     from core import version_manager as vm
     out = {}
